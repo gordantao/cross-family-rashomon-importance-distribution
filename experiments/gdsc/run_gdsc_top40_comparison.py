@@ -43,8 +43,20 @@ Each method is checkpointed separately (<task>/<method>_result.json plus
 methods), so --methods can run any subset -- e.g. one (task, method) pair per
 SLURM array task -- and reruns skip methods already checkpointed. Once every
 method has a checkpoint, the task's combined outputs (top_feature_overlap.csv,
-biomarker_recovery.csv, run_settings.json) are (re)built, and
-overall_task_summary.csv once every requested task is complete.
+biomarker_recovery.csv, holdout_paired_differences.csv, run_settings.json) are
+(re)built, and overall_task_summary.csv plus a combined
+holdout_paired_differences.csv once every requested task is complete.
+
+Holdout uncertainty (experiments/holdout_uncertainty.py): when the combined
+outputs are built, the panel is refit from each checkpoint's stored top
+features, every refit must reproduce its stored holdout_score exactly, and the
+test rows are bootstrapped within each class (--holdout-ci-bootstraps, default 2000, same
+resamples for every method) to give each holdout score -- and the panel average
+-- a percentile CI ({method}_holdout_ci_low__{evaluator}, ..._ci_high__...,
+{method}_holdout_ci_low_avg/_high_avg in the summary), and each method pair a
+paired difference with CI and bootstrap p-value (holdout_paired_differences.csv).
+Rerunning on a finished output dir therefore adds the CIs without rerunning any
+feature selection; --holdout-ci-* are not checkpoint settings.
 
 Differences from the Staellert script: features are standardized once after
 correlation filtering (so the logistic and RBF-SVM evaluators see scaled
@@ -77,6 +89,12 @@ from sklearn.svm import SVC
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from experiments.holdout_uncertainty import (  # noqa: E402
+    PAIRED_DIFFERENCES_FILE,
+    add_holdout_ci_arguments,
+    collect_paired_differences,
+    holdout_uncertainty_or_skip,
+)
 from gdsc_tasks import TASKS  # noqa: E402
 from rid.candidate_pool import DEFAULT_N_CANDIDATES_PER_FAMILY  # noqa: E402
 from rid import (
@@ -288,6 +306,7 @@ def _parse_args() -> argparse.Namespace:
         default=42,
         help="Random seed for reproducibility (default: 42)",
     )
+    add_holdout_ci_arguments(parser)
     add_logging_arguments(parser)
     return parser.parse_args()
 
@@ -1201,6 +1220,25 @@ def _run_single_task(
     )
     overlap_counts = _pairwise_overlap_counts(comparison, list(METHODS))
 
+    # Bootstrap CIs and paired differences for the holdout scores: the panel refit from
+    # the stored top features (checked against the stored scores), test rows resampled.
+    holdout_ci = holdout_uncertainty_or_skip(
+        task_name,
+        X_train=X_train, y_train=y_train, X_test=X_test, y_test=y_test,
+        method_feature_lists=method_feature_lists, evaluators=evaluator_panel, scoring=stepwise_scoring,
+        stored_scores={
+            method: {name: completed[method]["common_eval"][name]["holdout_score"] for name, _, _ in evaluator_panel}
+            for method in METHODS
+        },
+        n_bootstraps=args.holdout_ci_bootstraps, ci_level=args.holdout_ci_level, random_state=args.random_state,
+    )
+    paired, paired_path = holdout_ci["paired_differences"], task_output_dir / PAIRED_DIFFERENCES_FILE
+    if paired is None:
+        paired_path.unlink(missing_ok=True)
+    else:
+        paired.insert(0, "task_name", task_name)
+        _write_csv_atomic(paired, paired_path)
+
     settings = {
         "task_name": task_name,
         "task_config": task_config,
@@ -1222,6 +1260,7 @@ def _run_single_task(
                 "the folds stepwise selection maximized (optimistic for stepwise; diagnostic only)."
             ),
             "results": {method: completed[method]["common_eval"] for method in METHODS},
+            "holdout_uncertainty": holdout_ci["info"],
         },
         **{
             method: {key: value for key, value in completed[method].items() if key != "common_eval"}
@@ -1277,6 +1316,8 @@ def _run_single_task(
         row[f"{method}_biomarkers_in_top_k_with_proxies"] = int(method_recovery["in_top_k_with_proxies"].sum())
     row["n_biomarkers"] = len(task_config["biomarkers"])
     row.update(overlap_counts)
+    # Appended last so every pre-existing column keeps its position.
+    row.update(holdout_ci["ci_columns"])
 
     # Saved so whichever invocation finishes last can assemble every task's row.
     _write_json_atomic({**row, "run_key": _run_key(args)}, task_output_dir / "task_summary_row.json")
@@ -1336,6 +1377,12 @@ def main() -> None:
 
     overall_summary_path = output_dir / "overall_task_summary.csv"
     _write_csv_atomic(pd.DataFrame(overall_rows), overall_summary_path)
+    paired = collect_paired_differences([output_dir / name / PAIRED_DIFFERENCES_FILE for name in finished])
+    paired_path = output_dir / PAIRED_DIFFERENCES_FILE
+    if paired is None:
+        paired_path.unlink(missing_ok=True)
+    else:
+        _write_csv_atomic(paired, paired_path)
 
     run_manifest = {
         "args": vars(args),
@@ -1343,6 +1390,7 @@ def main() -> None:
         "tasks_pending": [name for name in TASK_REGISTRY if name not in finished],
         "methods": list(METHODS),
         "overall_summary_csv": str(overall_summary_path),
+        "holdout_paired_differences_csv": None if paired is None else str(paired_path),
     }
     manifest_path = output_dir / "run_manifest.json"
     _write_json_atomic(run_manifest, manifest_path)
@@ -1350,6 +1398,8 @@ def main() -> None:
     logger.info("=" * 70)
     logger.info("Completed")
     logger.info(f"  Overall summary:          {overall_summary_path}")
+    if paired is not None:
+        logger.info(f"  Paired differences:       {paired_path}")
     logger.info(f"  Run manifest:             {manifest_path}")
     logger.info("=" * 70)
 

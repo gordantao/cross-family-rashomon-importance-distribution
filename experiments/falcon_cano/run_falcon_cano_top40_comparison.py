@@ -52,9 +52,31 @@ characterizing importance but is a real handicap in a matched-k predictive
 comparison against stepwise selection, which gets redundancy-avoidance for
 free from its own greedy CV-scored search. Off (marginal) by default.
 
+Holdout uncertainty (experiments/holdout_uncertainty.py): the test rows are
+bootstrapped within each class (--holdout-ci-bootstraps, default 2000, same resamples for every
+method) and the fitted evaluators' test-row outputs rescored, giving each
+holdout score -- and the panel average -- a percentile CI
+({method}_holdout_ci_low__{evaluator}, ..._ci_high__...,
+{method}_holdout_ci_low_avg/_high_avg in overall_task_summary.csv) and each
+method pair a paired difference with CI and bootstrap p-value
+(holdout_paired_differences.csv). This script has no per-method checkpoints, so
+for a finished output dir --holdout-ci-only adds them without rerunning any
+feature selection: it reads each method's <method>_top_features.csv, refits the
+panel, refuses unless every refit reproduces the stored holdout_score exactly,
+then adds the CI columns to overall_task_summary.csv (existing columns
+untouched), writes holdout_paired_differences.csv and records the settings in
+run_settings.json.
+
+Outputs (in --output-dir): stepwise_logreg_top_features.csv,
+stepwise_rf_top_features.csv, rid_tree_top_features.csv,
+rid_cross_family_unweighted_truvarimp_top_features.csv, top_feature_overlap.csv,
+overall_task_summary.csv, holdout_paired_differences.csv, run_settings.json,
+run_manifest.json.
+
 Usage:
     python run_falcon_cano_top40_comparison.py
     sbatch run_falcon_cano_top40_comparison.sl
+    python run_falcon_cano_top40_comparison.py --holdout-ci-only --output-dir <finished run>
 """
 
 from __future__ import annotations
@@ -82,6 +104,14 @@ from sklearn.svm import SVC
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from experiments.holdout_uncertainty import (  # noqa: E402
+    PAIRED_DIFFERENCES_FILE,
+    HoldoutScoreMismatch,
+    add_holdout_ci_arguments,
+    compute_holdout_uncertainty,
+    holdout_uncertainty_or_skip,
+    log_holdout_uncertainty,
+)
 from correlation_threshold_sweep import find_elbow, sweep_thresholds  # noqa: E402
 from feature_count_selection import select_k_by_cv_gain, select_k_by_prob_positive  # noqa: E402
 from mrmr_selection import reorder_by_mrmr  # noqa: E402
@@ -106,6 +136,19 @@ from run_rashomon_falcon_cano import (  # noqa: E402
 logger = logging.getLogger(__name__)
 
 _AUTO_CORRELATION_THRESHOLD_SWEEP = np.round(np.arange(0.50, 0.991, 0.01), 3)
+
+TASK_NAME = "falcon_cano_bioavailability"
+# Each method's top-features file (the "feature" column, in rank order).
+TOP_FEATURES_FILES = {
+    "stepwise_logreg": "stepwise_logreg_top_features.csv",
+    "stepwise_rf": "stepwise_rf_top_features.csv",
+    "rid_tree": "rid_tree_top_features.csv",
+    "cross_family_unweighted_truvarimp": "rid_cross_family_unweighted_truvarimp_top_features.csv",
+}
+# Arguments that change the train/test rows, their columns or the evaluator panel's
+# scores; --holdout-ci-only refuses a finished run written under other values.
+_HOLDOUT_RECOMPUTE_KEYS = ("holdout_fraction", "holdout_seed", "correlation_threshold", "use_curated_descriptors",
+                           "stepwise_scoring", "random_state", "inject_redundant_duplicate", "redundancy_corr")
 
 
 def _correlation_threshold_arg(value: str):
@@ -356,6 +399,19 @@ def _parse_args() -> argparse.Namespace:
         default=0.95,
         help="Correlation strength between the injected duplicate and its source feature (default: 0.95)",
     )
+    parser.add_argument(
+        "--holdout-ci-only",
+        action="store_true",
+        default=False,
+        help=(
+            "Don't run any feature selection: read a finished run's <method>_top_features.csv "
+            "from --output-dir, refit the evaluator panel, refuse unless it reproduces the stored "
+            "holdout scores exactly, and add holdout CIs and paired differences to that run's "
+            "outputs. Pass the same data/holdout/correlation/scoring/random-state arguments "
+            "as the original run (default: off)"
+        ),
+    )
+    add_holdout_ci_arguments(parser)
     add_logging_arguments(parser)
     return parser.parse_args()
 
@@ -925,6 +981,77 @@ def _pairwise_overlap_counts(comparison: pd.DataFrame, method_names: list[str]) 
     return overlaps
 
 
+def _write_paired_differences(paired: pd.DataFrame | None, output_dir: Path) -> None:
+    paired_path = output_dir / PAIRED_DIFFERENCES_FILE
+    if paired is None:
+        paired_path.unlink(missing_ok=True)
+        return
+    paired.insert(0, "task_name", TASK_NAME)
+    paired.to_csv(paired_path, index=False)
+
+
+def add_holdout_cis_to_finished_run(args, output_dir: Path, X_train, y_train, X_test, y_test, holdout_meta) -> None:
+    """--holdout-ci-only: holdout CIs and paired differences for a finished run, from
+    its stored top features (no feature selection). Refuses if the run's settings, test
+    rows or stored holdout scores don't match what this invocation reproduces."""
+
+    settings_path = output_dir / "run_settings.json"
+    summary_path = output_dir / "overall_task_summary.csv"
+    for path in (settings_path, summary_path):
+        if not path.exists():
+            raise SystemExit(f"--holdout-ci-only: {path} not found; point --output-dir at a finished run")
+    settings = json.loads(settings_path.read_text(encoding="utf-8"))
+
+    current = json.loads(json.dumps({key: getattr(args, key) for key in _HOLDOUT_RECOMPUTE_KEYS}))
+    stored = {key: settings["args"].get(key) for key in _HOLDOUT_RECOMPUTE_KEYS}
+    if stored != current:
+        raise SystemExit(f"--holdout-ci-only: {settings_path} was written with {stored}, but this run uses "
+                         f"{current}; pass the original run's arguments")
+    stored_sha = settings["data_metadata"]["holdout"]["test_rows_sha256"]
+    if stored_sha != holdout_meta["test_rows_sha256"]:
+        raise SystemExit(f"--holdout-ci-only: test rows differ from the finished run's (sha256 {stored_sha} vs "
+                         f"{holdout_meta['test_rows_sha256']}); check --data")
+
+    method_feature_lists = {}
+    for method, file_name in TOP_FEATURES_FILES.items():
+        features = pd.read_csv(output_dir / file_name)["feature"].tolist()
+        if features != settings[method]["top_features"]:
+            raise SystemExit(f"--holdout-ci-only: {file_name} disagrees with run_settings.json's {method} top_features")
+        method_feature_lists[method] = features
+    logger.info(f"[holdout-ci] read stored top features: "
+                f"{ {method: len(features) for method, features in method_feature_lists.items()} }")
+
+    evaluator_panel = build_common_evaluator_panel(args.random_state)
+    results = settings["common_evaluators"]["results"]
+    try:
+        holdout_ci = compute_holdout_uncertainty(
+            X_train=X_train, y_train=y_train, X_test=X_test, y_test=y_test,
+            method_feature_lists=method_feature_lists, evaluators=evaluator_panel, scoring=args.stepwise_scoring,
+            stored_scores={
+                method: {name: results[method][name]["holdout_score"] for name, _, _ in evaluator_panel}
+                for method in method_feature_lists
+            },
+            n_bootstraps=args.holdout_ci_bootstraps, ci_level=args.holdout_ci_level, random_state=args.random_state,
+        )
+    except HoldoutScoreMismatch as exc:
+        raise SystemExit(f"--holdout-ci-only: {exc}") from exc
+    if holdout_ci["info"]["status"] != "ok":
+        raise SystemExit("--holdout-ci-only needs --holdout-ci-bootstraps > 0")
+    logger.info("[holdout-ci] every refit evaluator reproduces its stored holdout_score exactly")
+    log_holdout_uncertainty(holdout_ci, list(method_feature_lists))
+
+    # round_trip parsing so rewriting leaves every existing value's text unchanged.
+    summary = pd.read_csv(summary_path, float_precision="round_trip")
+    for column, value in holdout_ci["ci_columns"].items():
+        summary[column] = value
+    summary.to_csv(summary_path, index=False)
+    _write_paired_differences(holdout_ci["paired_differences"], output_dir)
+    settings["common_evaluators"]["holdout_uncertainty"] = holdout_ci["info"]
+    with settings_path.open("w", encoding="utf-8") as handle:
+        json.dump(settings, handle, indent=2)
+    logger.info(f"[holdout-ci] updated {summary_path}, {settings_path} and wrote {output_dir / PAIRED_DIFFERENCES_FILE}")
+
+
 def main() -> None:
     args = _parse_args()
     silence_warnings()
@@ -983,6 +1110,10 @@ def main() -> None:
             f"[redundancy] injected '{dup_name}' as a correlated duplicate of "
             f"'{args.inject_redundant_duplicate}' (corr={args.redundancy_corr})"
         )
+
+    if args.holdout_ci_only:
+        add_holdout_cis_to_finished_run(args, output_dir, X_train, y_train, X_test, y_test, holdout_meta)
+        return
 
     # Everything from here until the evaluator panel sees only the train rows; cv
     # only ever splits them (stepwise selection, CV-gain curves, in-train CV diagnostic).
@@ -1192,6 +1323,18 @@ def main() -> None:
     common_eval = run_common_evaluation_panel(
         X_train, y_train, X_test, y_test, method_feature_lists, evaluator_panel, cv, args.stepwise_scoring
     )
+    # Bootstrap CIs and paired differences for those holdout scores (test rows resampled).
+    holdout_ci = holdout_uncertainty_or_skip(
+        TASK_NAME,
+        X_train=X_train, y_train=y_train, X_test=X_test, y_test=y_test,
+        method_feature_lists=method_feature_lists, evaluators=evaluator_panel, scoring=args.stepwise_scoring,
+        stored_scores={
+            method: {name: common_eval[method][name]["holdout_score"] for name, _, _ in evaluator_panel}
+            for method in method_feature_lists
+        },
+        n_bootstraps=args.holdout_ci_bootstraps, ci_level=args.holdout_ci_level, random_state=args.random_state,
+    )
+    _write_paired_differences(holdout_ci["paired_differences"], output_dir)
 
     cross_family_rashomon = _summarize_cross_family_perf(cross_family_perf)
 
@@ -1235,6 +1378,7 @@ def main() -> None:
                 "the folds stepwise selection maximized (optimistic for stepwise; diagnostic only)."
             ),
             "results": common_eval,
+            "holdout_uncertainty": holdout_ci["info"],
         },
         "stepwise_logreg": {
             "scoring": args.stepwise_scoring,
@@ -1274,7 +1418,7 @@ def main() -> None:
         json.dump(settings, handle, indent=2)
 
     overall_row = {
-        "task_name": "falcon_cano_bioavailability",
+        "task_name": TASK_NAME,
         "task_type": "classification",
         "target_column": "target",
         "dataset_path": data_meta["dataset_path"],
@@ -1309,6 +1453,8 @@ def main() -> None:
         for name, ratio in credit_split_ratios.items():
             overall_row[f"{name}_credit_split_ratio"] = ratio
     overall_row.update(overlap_counts)
+    # Appended last so every pre-existing column keeps its position.
+    overall_row.update(holdout_ci["ci_columns"])
     overall_summary_path = output_dir / "overall_task_summary.csv"
     pd.DataFrame([overall_row]).to_csv(overall_summary_path, index=False)
 

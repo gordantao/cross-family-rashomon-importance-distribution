@@ -59,8 +59,21 @@ Outputs go to <--output-dir>/<label>/: per-method checkpoints
 (<method>_result.json, <method>_ranking.csv -- the k stepwise steps, or every
 feature for RID methods), and once all four are checkpointed,
 top_feature_overlap.csv, answer_key_recovery.csv (each method's rank of each
-answer-key gene), run_settings.json and summary_row.json;
-<--output-dir>/overall_summary.csv collects every finished label.
+answer-key gene), holdout_paired_differences.csv, run_settings.json and
+summary_row.json; <--output-dir>/overall_summary.csv and
+<--output-dir>/holdout_paired_differences.csv collect every finished label.
+
+Holdout uncertainty (experiments/holdout_uncertainty.py): when the combined
+outputs are built, the panel is refit from each checkpoint's stored top
+features, every refit must reproduce its stored holdout_score exactly, and the
+test *patients* are bootstrapped (each drawn patient brings all its rows;
+--holdout-ci-bootstraps, default 2000, same resamples for every method) to give
+each holdout score -- and the panel average -- a percentile CI
+({method}_holdout_ci_low__{evaluator}, ..._ci_high__...,
+{method}_holdout_ci_low_avg/_high_avg in the summary), and each method pair a
+paired difference with CI and bootstrap p-value (holdout_paired_differences.csv).
+Rerunning on a finished output dir therefore adds the CIs without rerunning any
+feature selection; --holdout-ci-* are not checkpoint settings.
 
 --profile timers|cprofile (default off) profiles each RID bootstrap without
 changing results: <label>/<method>_profile.csv (one row per bootstrap) and, for
@@ -93,6 +106,12 @@ from sklearn.svm import SVC
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from experiments.holdout_uncertainty import (  # noqa: E402
+    PAIRED_DIFFERENCES_FILE,
+    add_holdout_ci_arguments,
+    collect_paired_differences,
+    holdout_uncertainty_or_skip,
+)
 from prepare_express_data import ANSWER_KEY_GENES  # noqa: E402
 from rid.candidate_pool import DEFAULT_N_CANDIDATES_PER_FAMILY  # noqa: E402
 from rid import (  # noqa: E402
@@ -334,6 +353,7 @@ def _parse_args() -> argparse.Namespace:
         default=42,
         help="Random seed for reproducibility (default: 42)",
     )
+    add_holdout_ci_arguments(parser)
     add_logging_arguments(parser)
     return parser.parse_args()
 
@@ -1361,6 +1381,26 @@ def _run_label(args: argparse.Namespace, output_dir: Path) -> dict | None:
     )
     overlap_counts = _pairwise_overlap_counts(comparison, list(METHODS))
 
+    # Bootstrap CIs and paired differences for the holdout scores: the panel refit from
+    # the stored top features (checked against the stored scores), test patients resampled.
+    holdout_ci = holdout_uncertainty_or_skip(
+        args.label,
+        X_train=X_train, y_train=y_train, X_test=X_test, y_test=y_test,
+        method_feature_lists=method_feature_lists, evaluators=evaluator_panel, scoring=stepwise_scoring,
+        stored_scores={
+            method: {name: completed[method]["common_eval"][name]["holdout_score"] for name, _, _ in evaluator_panel}
+            for method in METHODS
+        },
+        n_bootstraps=args.holdout_ci_bootstraps, ci_level=args.holdout_ci_level, random_state=args.random_state,
+        groups_test=groups_test.to_numpy(),
+    )
+    paired, paired_path = holdout_ci["paired_differences"], label_output_dir / PAIRED_DIFFERENCES_FILE
+    if paired is None:
+        paired_path.unlink(missing_ok=True)
+    else:
+        paired.insert(0, "label", args.label)
+        _write_csv_atomic(paired, paired_path)
+
     settings = {
         "label": args.label,
         "answer_key_genes": list(ANSWER_KEY_GENES),
@@ -1383,6 +1423,7 @@ def _run_label(args: argparse.Namespace, output_dir: Path) -> dict | None:
                 "maximized (optimistic for stepwise; diagnostic only)."
             ),
             "results": {method: completed[method]["common_eval"] for method in METHODS},
+            "holdout_uncertainty": holdout_ci["info"],
         },
         **{
             method: {key: value for key, value in completed[method].items() if key != "common_eval"}
@@ -1440,6 +1481,8 @@ def _run_label(args: argparse.Namespace, output_dir: Path) -> dict | None:
         row[f"{method}_answer_key_in_top_k_with_proxies"] = int(method_recovery["in_top_k_with_proxies"].sum())
     row["n_answer_key_genes"] = len(ANSWER_KEY_GENES)
     row.update(overlap_counts)
+    # Appended last so every pre-existing column keeps its position.
+    row.update(holdout_ci["ci_columns"])
 
     # Saved so whichever invocation finishes last can assemble every label's row.
     _write_json_atomic({**row, "run_key": _run_key(args)}, label_output_dir / "summary_row.json")
@@ -1494,6 +1537,12 @@ def main() -> None:
 
     overall_summary_path = output_dir / "overall_summary.csv"
     _write_csv_atomic(pd.DataFrame(overall_rows), overall_summary_path)
+    paired = collect_paired_differences([output_dir / label / PAIRED_DIFFERENCES_FILE for label in finished])
+    paired_path = output_dir / PAIRED_DIFFERENCES_FILE
+    if paired is None:
+        paired_path.unlink(missing_ok=True)
+    else:
+        _write_csv_atomic(paired, paired_path)
 
     run_manifest = {
         "args": vars(args),
@@ -1501,6 +1550,7 @@ def main() -> None:
         "labels_pending": [label for label in LABELS if label not in finished],
         "methods": list(METHODS),
         "overall_summary_csv": str(overall_summary_path),
+        "holdout_paired_differences_csv": None if paired is None else str(paired_path),
     }
     manifest_path = output_dir / "run_manifest.json"
     _write_json_atomic(run_manifest, manifest_path)
@@ -1508,6 +1558,8 @@ def main() -> None:
     logger.info("=" * 70)
     logger.info("Completed")
     logger.info(f"  Overall summary:          {overall_summary_path}")
+    if paired is not None:
+        logger.info(f"  Paired differences:       {paired_path}")
     logger.info(f"  Run manifest:             {manifest_path}")
     logger.info("=" * 70)
 
