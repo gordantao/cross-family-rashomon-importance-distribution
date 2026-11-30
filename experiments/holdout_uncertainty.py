@@ -54,6 +54,16 @@ class HoldoutScoreMismatch(ValueError):
     """A refit evaluator didn't reproduce the stored holdout score."""
 
 
+def _ci_level_arg(value: str) -> float:
+    """argparse type: a level in (0, 1), checked up front so a typo like 95 fails at
+    startup rather than after hours of feature selection."""
+
+    level = float(value)
+    if not 0.0 < level < 1.0:
+        raise argparse.ArgumentTypeError(f"must be in (0, 1), got {value}")
+    return level
+
+
 def add_holdout_ci_arguments(parser: argparse.ArgumentParser) -> None:
     """--holdout-ci-bootstraps / --holdout-ci-level. Neither changes any method's
     result, so neither is a checkpoint setting."""
@@ -70,7 +80,7 @@ def add_holdout_ci_arguments(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--holdout-ci-level",
-        type=float,
+        type=_ci_level_arg,
         default=DEFAULT_CI_LEVEL,
         help=f"Percentile-interval level for those CIs. Not a checkpoint setting (default: {DEFAULT_CI_LEVEL})",
     )
